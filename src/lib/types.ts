@@ -287,7 +287,12 @@ export interface AudioCueData extends CueSummary {
 }
 
 /** How the source frame is mapped onto the output surface. */
-export type FitMode = "fit" | "fill" | "stretch";
+/** `native` = one source pixel per stage pixel (QLab without "Fill stage"). */
+export type FitMode = "fit" | "fill" | "stretch" | "native";
+
+/** The reference stage pixel geometry is measured on (mapped onto the output). */
+export const STAGE_WIDTH = 1920;
+export const STAGE_HEIGHT = 1080;
 
 /** Per-cue visual geometry for Video and Image cues. */
 export interface VideoGeometry {
@@ -305,6 +310,10 @@ export interface VideoGeometry {
   crop_right: number;
   crop_top: number;
   crop_bottom: number;
+  /** Picture centre's offset from the stage centre, in stage pixels (+X right). */
+  translation_x: number;
+  /** Picture centre's offset from the stage centre, in stage pixels (+Y up). */
+  translation_y: number;
 }
 
 /** Neutral geometry (engine defaults). */
@@ -318,6 +327,8 @@ export const DEFAULT_GEOMETRY: VideoGeometry = {
   crop_right: 0,
   crop_top: 0,
   crop_bottom: 0,
+  translation_x: 0,
+  translation_y: 0,
 };
 
 /** How a visual cue's pixels combine with the layers below it. */

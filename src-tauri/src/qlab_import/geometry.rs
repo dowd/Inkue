@@ -1,5 +1,7 @@
 //! QLab Fade cue geometry (the Geometry tab, Curve and Path modes) → the
-//! Inkue Fade's `geometry`, `fade_opacity` and `target_brightness_pct`.
+//! Inkue Fade's `geometry`, `fade_opacity` and `target_brightness_pct`; and a
+//! Video / Camera cue's own Geometry tab (Full Screen or Custom) → the Inkue
+//! cue's `geometry` ([`picture`]; keys from `docs/custom-geometry-plan.md`).
 //!
 //! Every key read here was decoded from real QLab 5 workspaces (build 5603),
 //! one setting changed per file, and the result checked on screen in Inkue.
@@ -22,6 +24,7 @@
 use serde_json::{json, Value};
 
 use super::outputs::VideoOutputs;
+use crate::engine::output_engine::{STAGE_HEIGHT, STAGE_WIDTH};
 
 /// Stage size when the workspace declares none (QLab 4 surfaces).
 const FALLBACK_STAGE: (f64, f64) = (1920.0, 1080.0);
@@ -83,7 +86,11 @@ fn curve(cue: &Value, (width, height): (f64, f64)) -> FadeGeometry {
         let x = number(cue, "scaleX").unwrap_or(1.0);
         let y = number(cue, "scaleY").unwrap_or(x);
         if (x - y).abs() < 1e-9 {
-            Some(x)
+            // QLab's target is the cue's absolute scale; Inkue's multiplies
+            // the size the cue's own geometry already gives the picture.
+            let target = cue.get("cueTarget").unwrap_or(&Value::Null);
+            let own = if is_custom(target) { custom_scale(target).0 } else { 1.0 };
+            Some(if own > 0.0 { x / own } else { x })
         } else {
             out.notes.push(format!(
                 "[QLab scale fade to X {x} × Y {y} not converted — Inkue scales both axes together]"
@@ -235,6 +242,107 @@ fn path(cue: &Value, stage: Option<(f64, f64)>) -> FadeGeometry {
 }
 
 // ---------------------------------------------------------------------------
+// Picture cues (Video / Camera): the cue's own Geometry tab
+// ---------------------------------------------------------------------------
+
+/// What a QLab picture cue's own geometry becomes in Inkue.
+#[derive(Debug, Default, PartialEq)]
+pub struct PictureGeometry {
+    /// The Inkue cue's `geometry` value; `None` = Inkue's default (Fit).
+    pub geometry: Option<Value>,
+    /// Notes about what could not be converted.
+    pub notes: Vec<String>,
+}
+
+/// `fullScreen: false` = Custom mode.  A cue without the key (QLab 4) is
+/// treated as Full Screen.
+fn is_custom(cue: &Value) -> bool {
+    match cue.get("fullScreen") {
+        Some(Value::Bool(b)) => !b,
+        Some(v) => v.as_i64() == Some(0),
+        None => false,
+    }
+}
+
+/// `(scaleX, scaleY)`, Y following X when absent.
+fn custom_scale(cue: &Value) -> (f64, f64) {
+    let x = number(cue, "scaleX").unwrap_or(1.0);
+    (x, number(cue, "scaleY").unwrap_or(x))
+}
+
+/// `lastSeenViewportInfo.boundsOnStage` = `"{{0, 0}, {2880, 1800}}"` → its size.
+fn bounds_size(cue: &Value) -> Option<(f64, f64)> {
+    let text = cue.pointer("/lastSeenViewportInfo/boundsOnStage")?.as_str()?;
+    let size = text.trim().strip_suffix("}}")?.rsplit_once('{')?.1;
+    let (w, h) = size.split_once(',')?;
+    let (w, h): (f64, f64) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    (w > 0.0 && h > 0.0).then_some((w, h))
+}
+
+/// Clockwise degrees of a pure Z-rotation quaternion `[x, y, z, w]`, or
+/// `Err(())` when it also turns about X or Y.  QLab's +Z is anticlockwise.
+fn z_rotation(cue: &Value) -> Result<f64, ()> {
+    let Some(q) = cue.get("quaternion").and_then(Value::as_array) else { return Ok(0.0) };
+    let c = |i: usize| q.get(i).and_then(Value::as_f64).unwrap_or(0.0);
+    let (x, y, z, w) = (c(0), c(1), c(2), if q.len() > 3 { c(3) } else { 1.0 });
+    if x.abs() > 1e-4 || y.abs() > 1e-4 {
+        return Err(());
+    }
+    Ok((-2.0 * z.atan2(w)).to_degrees().rem_euclid(360.0))
+}
+
+/// Map a QLab Video / Camera cue's own geometry.
+///
+/// Full Screen (Fit style) is Inkue's default, so nothing is written.  Custom
+/// becomes Native: QLab's stage pixels are rescaled onto Inkue's
+/// 1920 × 1080 reference stage, so a picture keeps its place and its size
+/// relative to the stage.
+pub fn picture(cue: &Value, outputs: &VideoOutputs) -> PictureGeometry {
+    let mut out = PictureGeometry::default();
+    if !is_custom(cue) {
+        let style = number(cue, "fillStyle").unwrap_or(0.0) as i64;
+        if style != 0 {
+            out.notes.push(format!("[QLab Full Screen style {style} not decoded — imported as Fit]"));
+        }
+        return out;
+    }
+    let (width, height) = outputs.stage_size_of(cue).or_else(|| bounds_size(cue)).unwrap_or(FALLBACK_STAGE);
+
+    let (sx, sy) = custom_scale(cue);
+    if (sx - sy).abs() > 1e-9 {
+        out.notes.push(format!(
+            "[QLab scale X {sx} × Y {sy} imported as {sx} — Inkue scales both axes together]"
+        ));
+    }
+    let rotation = z_rotation(cue).unwrap_or_else(|()| {
+        out.notes.push("[QLab X/Y rotation (3D tilt) not converted]".into());
+        0.0
+    });
+    let origin = (number(cue, "originX").unwrap_or(0.0), number(cue, "originY").unwrap_or(0.0));
+    if origin != (0.0, 0.0) {
+        out.notes.push(format!(
+            "[QLab anchor ({}, {}) not converted — Inkue scales and rotates about the centre]",
+            origin.0, origin.1
+        ));
+    }
+    if ["cropTop", "cropLeft", "cropRight", "cropBottom"]
+        .iter()
+        .any(|k| number(cue, k).unwrap_or(0.0) != 0.0)
+    {
+        out.notes.push("[QLab crop (source pixels) not converted — set it in the Geometry tab]".into());
+    }
+
+    out.geometry = Some(json!({
+        "fit_mode": "native",
+        "scale": sx * STAGE_HEIGHT / height,
+        "translation_x": number(cue, "translationX").unwrap_or(0.0) * STAGE_WIDTH / width,
+        "translation_y": number(cue, "translationY").unwrap_or(0.0) * STAGE_HEIGHT / height,
+        "rotation": (rotation.round() as u32) % 360,
+    }));
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -249,6 +357,92 @@ mod tests {
             "uniqueID": "CDCD7077-5C6C-4DF4-B60E-4E21024CF57C",
             "viewport": { "uniqueID": "031791CF-6819-49E6-9C52-84164CF20194" },
         }] } }))
+    }
+
+    /// A Custom-mode Video cue on the 2880 × 1800 stage.
+    fn custom_video(extra: Value) -> Value {
+        let mut cue = json!({
+            "__class__": "VideoCue", "fullScreen": false,
+            "viewportID": "031791CF-6819-49E6-9C52-84164CF20194",
+            "translationX": 300.0, "translationY": 200.0, "scaleX": 2.0, "scaleY": 2.0,
+            "preserveAspectRatio": true,
+        });
+        if let (Some(c), Some(e)) = (cue.as_object_mut(), extra.as_object()) {
+            c.extend(e.clone());
+        }
+        cue
+    }
+
+    #[test]
+    fn full_screen_fit_keeps_inkues_default() {
+        let cue = json!({ "__class__": "VideoCue", "fullScreen": true, "fillStyle": 0, "translationX": 50.0 });
+        assert_eq!(picture(&cue, &outputs()), PictureGeometry::default());
+        let other = json!({ "fullScreen": true, "fillStyle": 2 });
+        assert_eq!(picture(&other, &outputs()).notes.len(), 1, "an unknown style is named");
+        assert_eq!(picture(&json!({}), &outputs()), PictureGeometry::default(), "QLab 4: no key");
+    }
+
+    #[test]
+    fn custom_becomes_native_on_the_reference_stage() {
+        let g = picture(&custom_video(json!({})), &outputs());
+        assert!(g.notes.is_empty(), "{:?}", g.notes);
+        let g = g.geometry.unwrap();
+        assert_eq!(g["fit_mode"], "native");
+        // 2880 × 1800 → 1920 × 1080: x × 2/3, y and sizes × 0.6.
+        assert!((g["translation_x"].as_f64().unwrap() - 200.0).abs() < 1e-9);
+        assert!((g["translation_y"].as_f64().unwrap() - 120.0).abs() < 1e-9);
+        assert!((g["scale"].as_f64().unwrap() - 1.2).abs() < 1e-9);
+        assert_eq!(g["rotation"], 0);
+        // And it loads as a VideoGeometry.
+        let geometry: crate::engine::output_engine::VideoGeometry = serde_json::from_value(g).unwrap();
+        assert_eq!(geometry.fit_mode, crate::engine::output_engine::FitMode::Native);
+    }
+
+    #[test]
+    fn custom_mode_flag_may_be_an_int() {
+        let cue = custom_video(json!({ "fullScreen": 0 }));
+        assert!(picture(&cue, &outputs()).geometry.is_some());
+    }
+
+    #[test]
+    fn stage_size_falls_back_to_the_cues_last_viewport() {
+        let cue = custom_video(json!({
+            "viewportID": "NOT-A-STAGE",
+            "lastSeenViewportInfo": { "boundsOnStage": "{{0, 0}, {3840, 2160}}" },
+        }));
+        // No stages declared at all → the cue's own viewport bounds.
+        let none = VideoOutputs::from_settings(&json!({}));
+        let g = picture(&cue, &none).geometry.unwrap();
+        assert!((g["translation_x"].as_f64().unwrap() - 150.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn z_rotation_is_read_clockwise_and_3d_tilt_is_noted() {
+        // Z +30 in QLab (anticlockwise) = 330 clockwise.
+        let cue = custom_video(json!({ "quaternion": [0.0, 0.0, 0.258_819, 0.965_926] }));
+        assert_eq!(picture(&cue, &outputs()).geometry.unwrap()["rotation"], 330);
+        let tilted = custom_video(json!({ "quaternion": [0.1677, 0.0449, 0.2549, 0.9513] }));
+        let g = picture(&tilted, &outputs());
+        assert_eq!(g.geometry.unwrap()["rotation"], 0);
+        assert_eq!(g.notes.len(), 1);
+    }
+
+    #[test]
+    fn anchor_crop_and_unlocked_scale_are_noted() {
+        let cue = custom_video(json!({ "originX": 100.0, "originY": 50.0, "cropTop": 10.0, "scaleY": 0.5 }));
+        assert_eq!(picture(&cue, &outputs()).notes.len(), 3);
+    }
+
+    #[test]
+    fn a_scale_fade_is_relative_to_a_custom_targets_own_scale() {
+        let fade = |target: Value| json!({
+            "__class__": "FadeCue", "fadeType": 1, "cueTarget": target,
+            "doScale": true, "scaleX": 1.0, "scaleY": 1.0,
+        });
+        let g = map(&fade(custom_video(json!({}))), &outputs()).geometry.unwrap();
+        assert!((g["scale"].as_f64().unwrap() - 0.5).abs() < 1e-9, "2 → 1 halves it");
+        let g = map(&fade(json!({ "fullScreen": true })), &outputs()).geometry.unwrap();
+        assert_eq!(g["scale"].as_f64(), Some(1.0));
     }
 
     /// A QLab Path fade as decoded from `path.qlab5`, with leftover

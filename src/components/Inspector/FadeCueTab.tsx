@@ -3,6 +3,7 @@
 
 import { useEffect, useState } from "react";
 import type { CueSummary, CurveGeometry, FadeCueData, FadeShapes, ScreenInfo } from "../../lib/types";
+import { STAGE_HEIGHT, STAGE_WIDTH } from "../../lib/types";
 import { listVideoScreens } from "../../lib/commands";
 import { CurveEditor } from "../Curve/CurveEditor";
 
@@ -254,22 +255,22 @@ export function FadeCueTab({
             onToggle={(v) => patchGeometry({ translation: v ? [moveX, moveY] : null })}
           >
             <Grid2>
-              <MiniField label="X (± of width, + = right)">
+              <MiniField label="To X (stage px, + = right)">
                 <NumberInput
-                  value={moveX}
-                  step={0.01}
-                  min={-2}
-                  max={2}
-                  onCommit={(v) => patchGeometry({ translation: [v, moveY] })}
+                  value={Math.round(moveX * STAGE_WIDTH * 10) / 10}
+                  step={1}
+                  min={-2 * STAGE_WIDTH}
+                  max={2 * STAGE_WIDTH}
+                  onCommit={(v) => patchGeometry({ translation: [v / STAGE_WIDTH, moveY] })}
                 />
               </MiniField>
-              <MiniField label="Y (± of height, + = up)">
+              <MiniField label="To Y (stage px, + = up)">
                 <NumberInput
-                  value={moveY}
-                  step={0.01}
-                  min={-2}
-                  max={2}
-                  onCommit={(v) => patchGeometry({ translation: [moveX, v] })}
+                  value={Math.round(moveY * STAGE_HEIGHT * 10) / 10}
+                  step={1}
+                  min={-2 * STAGE_HEIGHT}
+                  max={2 * STAGE_HEIGHT}
+                  onCommit={(v) => patchGeometry({ translation: [moveX, v / STAGE_HEIGHT] })}
                 />
               </MiniField>
             </Grid2>
@@ -280,7 +281,7 @@ export function FadeCueTab({
             onToggle={(v) => patchGeometry({ scale: v ? 1 : null })}
           >
             <SliderRow
-              label="To"
+              label="To (× cue)"
               value={geometry.scale ?? 1}
               min={0.05}
               max={8}

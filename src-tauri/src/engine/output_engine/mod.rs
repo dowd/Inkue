@@ -38,6 +38,7 @@ pub use motion::{CurveMotion, LayerMotion, MotionParam, MotionProgram, MotionSto
 pub use types::{
     ContentRequest, CrossfadePhase, CrossfadeRequest, FitMode, LayerStyle, OutputConfig, OutputId,
     OutputStatus, OutputTransform, ScreenInfo, TestPattern, VideoGeometry, VoiceId, MAIN_OUTPUT,
+    STAGE_HEIGHT, STAGE_WIDTH,
 };
 use types::compose_display_props;
 
@@ -687,11 +688,11 @@ impl OutputEngine {
     /// cue that is on screen; the load path applies geometry itself.
     pub fn apply_geometry(&self, voice_id: VoiceId, geometry: &VideoGeometry) {
         let Some(slot) = output::slot_for_voice(voice_id) else { return };
-        apply_scalar_geometry(&slot.lib, slot.mpv_ctx.0, geometry);
-        let applied = try_apply_crop(&slot.lib, slot.mpv_ctx.0, geometry);
+        let surface = output::surface_size_of(slot.output_id).unwrap_or((1920, 1080));
+        let applied = apply_slot_geometry(&slot.lib, slot.mpv_ctx.0, geometry, surface);
         if let Ok(mut st) = slot.state.lock() {
-            st.geometry = *geometry;
-            st.crop_applied = applied || !geometry.has_crop();
+            st.set_geometry(*geometry);
+            st.pixel_geometry_applied = applied;
         }
         slot.wake();
     }
@@ -1433,34 +1434,68 @@ pub(super) unsafe fn get_prop_i64(lib: &MpvLib, ctx: *mut c_void, name: &str) ->
     (ret == 0).then_some(val)
 }
 
-/// Apply the pixel `video-crop` derived from `geometry` — possible only once
-/// the source dimensions (`video-params/w|h`) are known.  Returns `false`
-/// when they are not yet available (caller keeps the crop pending).
-pub(super) fn try_apply_crop(lib: &MpvLib, ctx: *mut c_void, geometry: &VideoGeometry) -> bool {
-    unsafe {
-        let w = get_prop_i64(lib, ctx, "video-params/w").unwrap_or(0);
-        let h = get_prop_i64(lib, ctx, "video-params/h").unwrap_or(0);
-        if w <= 0 || h <= 0 {
-            return false;
-        }
-        match geometry.crop_rect_px(w as u32, h as u32) {
-            Some((cw, ch, cx, cy)) => {
-                prop_str(lib, ctx, "video-crop", &format!("{cw}x{ch}+{cx}+{cy}"));
+/// Apply a cue's whole geometry to a slot's mpv context: fit, zoom, pan,
+/// rotation and the pixel crop, with native size and stage-pixel translation
+/// resolved against the source and the output's surface size.
+///
+/// Returns `false` when the geometry needs the source dimensions and mpv has
+/// not reported them yet — the caller re-applies at `VIDEO_RECONFIG`.
+pub(super) fn apply_slot_geometry(
+    lib: &MpvLib,
+    ctx: *mut c_void,
+    geometry: &VideoGeometry,
+    surface: (u32, u32),
+) -> bool {
+    // SAFETY: plain property reads on a live mpv handle owned by the slot.
+    let params = unsafe {
+        match (
+            get_prop_i64(lib, ctx, "video-params/w"),
+            get_prop_i64(lib, ctx, "video-params/h"),
+            get_prop_i64(lib, ctx, "video-params/dw"),
+            get_prop_i64(lib, ctx, "video-params/dh"),
+        ) {
+            (Some(w), Some(h), dw, dh) if w > 0 && h > 0 => {
+                let (w, h) = (w as u32, h as u32);
+                Some((w, h, dw.map_or(w, |v| v.max(1) as u32), dh.map_or(h, |v| v.max(1) as u32)))
             }
-            None => prop_str(lib, ctx, "video-crop", ""),
+            _ => None,
         }
-        true
+    };
+    let source = params.and_then(|p| types::displayed_source_size(geometry, p));
+    let props = types::resolve_display_props(
+        geometry,
+        source,
+        (surface.0 as f64, surface.1 as f64),
+    );
+    push_display_props(lib, ctx, geometry, &props);
+    if let Some((w, h, _, _)) = params {
+        let crop = match geometry.crop_rect_px(w, h) {
+            Some((cw, ch, cx, cy)) => format!("{cw}x{ch}+{cx}+{cy}"),
+            None => String::new(),
+        };
+        // SAFETY: as above.
+        unsafe { prop_str(lib, ctx, "video-crop", &crop) };
     }
+    !geometry.needs_source_size() || source.is_some()
 }
 
-/// Push a geometry's scalar mpv properties (everything except the pixel
-/// crop, which needs the source dimensions).  Per-context — used by both the
-/// overlay context and each video slot.
+/// Push a geometry's scalar mpv properties with no pixel resolution (the
+/// overlay context, which only ever shows neutral geometry).
 ///
 /// The cue geometry is applied **pure** (the global OutputTransform lives in
 /// the warp render pass).
 pub(super) fn apply_scalar_geometry(lib: &MpvLib, ctx: *mut c_void, geometry: &VideoGeometry) {
     let props = compose_display_props(geometry, &OutputTransform::default());
+    push_display_props(lib, ctx, geometry, &props);
+}
+
+fn push_display_props(
+    lib: &MpvLib,
+    ctx: *mut c_void,
+    geometry: &VideoGeometry,
+    props: &types::EffectiveDisplayProps,
+) {
+    // SAFETY: plain property writes on a live mpv handle.
     unsafe {
         let (keepaspect, panscan) = geometry.fit_props();
         prop_str(lib, ctx, "keepaspect", keepaspect);

@@ -315,6 +315,13 @@ pub(super) fn all_slots() -> Vec<Arc<VideoSlot>> {
     all_outputs().iter().flat_map(|o| o.slots_snapshot()).collect()
 }
 
+/// Current surface size in pixels of output `id` (`None` = no such output).
+pub(super) fn surface_size_of(id: OutputId) -> Option<(u32, u32)> {
+    all_outputs().into_iter().find(|o| o.id == id).map(|o| {
+        (o.width.load(Ordering::Relaxed), o.height.load(Ordering::Relaxed))
+    })
+}
+
 /// The slot currently owning `voice`, on whichever output it plays.
 pub(super) fn slot_for_voice(voice: VoiceId) -> Option<Arc<VideoSlot>> {
     all_slots().into_iter().find(|s| {

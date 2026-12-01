@@ -3,13 +3,14 @@
 // (layer order / opacity / blend) live in the Layer tab.
 
 import type { CameraCueData, FitMode, ImageCueData, VideoCueData, VideoGeometry } from "../../lib/types";
-import { DEFAULT_GEOMETRY } from "../../lib/types";
+import { DEFAULT_GEOMETRY, STAGE_HEIGHT, STAGE_WIDTH } from "../../lib/types";
 import { Grid2, MiniField, NumberInput, Section, Segmented, SliderRow } from "./Field";
 
 const FIT_MODES: { value: FitMode; label: string; hint: string }[] = [
   { value: "fit", label: "Fit", hint: "keep aspect, letterbox" },
   { value: "fill", label: "Fill", hint: "keep aspect, crop overflow" },
   { value: "stretch", label: "Stretch", hint: "ignore aspect ratio" },
+  { value: "native", label: "Native", hint: "1 video pixel = 1 stage pixel (QLab without Fill Stage)" },
 ];
 
 export function GeometryTab({
@@ -19,7 +20,8 @@ export function GeometryTab({
   cue: VideoCueData | ImageCueData | CameraCueData;
   onSave: (p: Partial<VideoCueData | ImageCueData | CameraCueData>) => void;
 }) {
-  const geometry: VideoGeometry = cue.geometry ?? DEFAULT_GEOMETRY;
+  // Spread over the defaults: a cue saved before a field existed lacks it.
+  const geometry: VideoGeometry = { ...DEFAULT_GEOMETRY, ...cue.geometry };
   const patch = (partial: Partial<VideoGeometry>) =>
     onSave({ geometry: { ...geometry, ...partial } });
 
@@ -32,7 +34,10 @@ export function GeometryTab({
     geometry.crop_left === 0 &&
     geometry.crop_right === 0 &&
     geometry.crop_top === 0 &&
-    geometry.crop_bottom === 0;
+    geometry.crop_bottom === 0 &&
+    geometry.translation_x === 0 &&
+    geometry.translation_y === 0;
+  const hasLegacyPan = geometry.pan_x !== 0 || geometry.pan_y !== 0;
 
   return (
     <>
@@ -47,27 +52,62 @@ export function GeometryTab({
         </div>
       </Section>
 
-      <Section title="Position & Scale">
+      <Section
+        title="Position & Scale"
+        hint={`Stage pixels on a ${STAGE_WIDTH} × ${STAGE_HEIGHT} stage, from its centre; +Y is up.`}
+      >
         <Grid2>
-          <MiniField label="Position X (± of width)">
+          <MiniField label="Position X (px)">
             <NumberInput
-              value={geometry.pan_x}
-              step={0.01}
-              min={-1}
-              max={1}
-              onCommit={(v) => patch({ pan_x: v })}
+              value={geometry.translation_x}
+              step={1}
+              min={-2 * STAGE_WIDTH}
+              max={2 * STAGE_WIDTH}
+              onCommit={(v) => patch({ translation_x: v })}
             />
           </MiniField>
-          <MiniField label="Position Y (± of height)">
+          <MiniField label="Position Y (px)">
             <NumberInput
-              value={geometry.pan_y}
-              step={0.01}
-              min={-1}
-              max={1}
-              onCommit={(v) => patch({ pan_y: v })}
+              value={geometry.translation_y}
+              step={1}
+              min={-2 * STAGE_HEIGHT}
+              max={2 * STAGE_HEIGHT}
+              onCommit={(v) => patch({ translation_y: v })}
+            />
+          </MiniField>
+          <MiniField label="Scale (%)">
+            <NumberInput
+              value={Math.round(geometry.scale * 1000) / 10}
+              step={1}
+              min={5}
+              max={800}
+              onCommit={(v) => patch({ scale: v / 100 })}
             />
           </MiniField>
         </Grid2>
+        {hasLegacyPan && (
+          <>
+            <Grid2>
+              <MiniField label="Offset X (± of width)">
+                <NumberInput value={geometry.pan_x} step={0.01} min={-3} max={3}
+                  onCommit={(v) => patch({ pan_x: v })} />
+              </MiniField>
+              <MiniField label="Offset Y (± of height)">
+                <NumberInput value={geometry.pan_y} step={0.01} min={-3} max={3}
+                  onCommit={(v) => patch({ pan_y: v })} />
+              </MiniField>
+            </Grid2>
+            <div style={{ fontSize: 11, color: "var(--wc-text-faint)", marginBottom: 6 }}>
+              Older fractional offset, added to the position.{" "}
+              <button
+                onClick={() => patch({ pan_x: 0, pan_y: 0 })}
+                style={{ fontSize: 11, padding: "1px 6px", cursor: "pointer" }}
+              >
+                Clear
+              </button>
+            </div>
+          </>
+        )}
         <SliderRow
           label="Scale"
           value={geometry.scale}

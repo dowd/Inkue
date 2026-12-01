@@ -1013,6 +1013,8 @@ mod tests {
             crop_right: 0.0,
             crop_top: 0.1,
             crop_bottom: 0.0,
+            translation_x: -660.0,
+            translation_y: 120.0,
         };
 
         let json = cue.serialize();

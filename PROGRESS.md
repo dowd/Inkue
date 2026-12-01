@@ -225,6 +225,31 @@ this drift.
 Condensed log — what each version changed and the key files. Bug entries keep the
 fix, not the full investigation.
 
+### Unreleased (2026-12-01) — Native size and stage-pixel position (branch `feat/native-geometry`)
+
+A first, smaller step of [`docs/custom-geometry-plan.md`](docs/custom-geometry-plan.md): a
+picture can start at its own pixel size, anywhere on the stage, and a move fade starts from there.
+
+- **`FitMode::Native`**: one source pixel per pixel of a 1920 × 1080 reference stage
+  (`STAGE_WIDTH`/`STAGE_HEIGHT`), mapped onto the output by height, times `scale`. Done in mpv
+  (`video-zoom`), resolved at `VIDEO_RECONFIG` once the source size is known
+  (`resolve_display_props`), and again when the output is resized. Fit/Fill/Stretch are unchanged.
+- **`translation_x/y`** (stage px, +Y up) on `VideoGeometry`: applied by the **compositor**, as the
+  layer's resting transform (`SlotState::motion_base`), not by mpv — so a picture that starts
+  partly off stage is not clipped before a fade moves it on. Live edits move an unmoved layer only.
+- **Geometry fades are absolute** (plan D4): translation targets and path points are stage
+  positions, starting from the cue's own position. No change for cues without a translation.
+  Scale/rotation fades still multiply the cue's own size.
+- Inspector: Native in the Fit menu; Position X/Y in stage px and a typed Scale %; the legacy
+  fractional pan shows only when set. Fade Cue position fields show stage px (storage unchanged).
+- **QLab import** of a Video/Camera cue's own geometry (`qlab_import::geometry::picture`):
+  Custom (`fullScreen: false`) → Native with translation, uniform scale and Z rotation rescaled
+  from the QLab stage (or `lastSeenViewportInfo.boundsOnStage`) to the reference stage; anchor,
+  crop, unlocked scale, 3D tilt and Full Screen styles other than Fit go to the notes. A QLab
+  scale fade is divided by its Custom target's own scale. `qlab2inkue` needs the same mapping.
+- Checked in the app on macOS; unit tests in `types.rs`, `slot.rs` and `geometry.rs`.
+  Windows and Linux not checked on screen. Rebased onto 1.5.0.
+
 ### 1.5.0 (2026-12-05) — Review fixes before merging #17
 
 - `PathEditor.tsx`: a dragged point is drawn from a local draft and saved **once, on

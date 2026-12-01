@@ -371,6 +371,10 @@ fn render_thread_main(
             );
             w_px = new_w;
             h_px = new_h;
+            // A native-size picture is sized relative to the surface.
+            for s in output.slots_snapshot() {
+                slot::refresh_pixel_geometry(&s, (w_px, h_px));
+            }
         }
 
         let (alpha, _) = output.tick_fade();

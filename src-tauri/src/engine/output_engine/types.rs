@@ -57,7 +57,18 @@ pub enum FitMode {
     Fill,
     /// Ignore aspect ratio and fill the surface exactly (`keepaspect=no`).
     Stretch,
+    /// Native size (QLab without "Fill stage"): one source pixel per stage
+    /// pixel of the [`STAGE_WIDTH`] × [`STAGE_HEIGHT`] reference stage, before
+    /// `scale`.  Needs the source dimensions — see [`resolve_display_props`].
+    Native,
 }
+
+/// Width of the reference stage that pixel geometry is measured on.  It is
+/// mapped onto the real output surface, so positions and native sizes hold
+/// whatever resolution the projector runs at (as a QLab stage does).
+pub const STAGE_WIDTH: f64 = 1920.0;
+/// Height of the reference stage — see [`STAGE_WIDTH`].
+pub const STAGE_HEIGHT: f64 = 1080.0;
 
 fn geometry_default_scale() -> f64 {
     1.0
@@ -123,6 +134,15 @@ pub struct VideoGeometry {
     pub crop_top: f64,
     #[serde(default)]
     pub crop_bottom: f64,
+    /// Horizontal offset of the picture's centre from the stage centre, in
+    /// reference-stage pixels (+X right).  Applied by the compositor as the
+    /// layer's resting position (not by mpv), so geometry fades start here.
+    #[serde(default)]
+    pub translation_x: f64,
+    /// Vertical offset of the picture's centre from the stage centre, in
+    /// reference-stage pixels (+Y **up**, as QLab and Inkue's geometry fades).
+    #[serde(default)]
+    pub translation_y: f64,
 }
 
 impl Default for VideoGeometry {
@@ -137,11 +157,20 @@ impl Default for VideoGeometry {
             crop_right: 0.0,
             crop_top: 0.0,
             crop_bottom: 0.0,
+            translation_x: 0.0,
+            translation_y: 0.0,
         }
     }
 }
 
 impl VideoGeometry {
+    /// `true` when the mpv properties depend on the source dimensions (pixel
+    /// crop or native size) and so must be resolved again once mpv reports
+    /// them (`VIDEO_RECONFIG`).
+    pub fn needs_source_size(&self) -> bool {
+        self.has_crop() || self.fit_mode == FitMode::Native
+    }
+
     /// `true` when every field is at its neutral value (engine defaults).
     pub fn is_default(&self) -> bool {
         *self == Self::default()
@@ -160,7 +189,7 @@ impl VideoGeometry {
     /// mpv `keepaspect` / `panscan` property values for the fit mode.
     pub fn fit_props(&self) -> (&'static str, &'static str) {
         match self.fit_mode {
-            FitMode::Fit => ("yes", "0"),
+            FitMode::Fit | FitMode::Native => ("yes", "0"),
             FitMode::Fill => ("yes", "1"),
             FitMode::Stretch => ("no", "0"),
         }
@@ -311,6 +340,51 @@ pub(crate) fn compose_display_props(
         pan_y: cue.pan_y + transform.pan_y,
         rotation: (rotation.round() as u32) % 360,
     }
+}
+
+/// Display size in pixels of the source mpv scales: the crop rect when one is
+/// set, aspect-corrected (`dw/w`), with width and height swapped for a
+/// quarter-turn rotation (mpv rotates before it scales).
+///
+/// `params` = mpv `video-params` `(w, h, dw, dh)`.
+pub(crate) fn displayed_source_size(geometry: &VideoGeometry, params: (u32, u32, u32, u32)) -> Option<(f64, f64)> {
+    let (w, h, dw, dh) = params;
+    if w == 0 || h == 0 || dw == 0 || dh == 0 {
+        return None;
+    }
+    let (cw, ch) = geometry.crop_rect_px(w, h).map(|(cw, ch, _, _)| (cw, ch)).unwrap_or((w, h));
+    let sx = cw as f64 * dw as f64 / w as f64;
+    let sy = ch as f64 * dh as f64 / h as f64;
+    Some(if geometry.rotation % 180 == 90 { (sy, sx) } else { (sx, sy) })
+}
+
+/// The mpv display properties of a cue, with native size resolved against
+/// the source and surface sizes.
+///
+/// mpv scales the source by the fit factor, then by `2^video-zoom`
+/// (`aspect.c`).  Native size is a zoom of `scale × stage_to_surface / fit`,
+/// the stage mapped onto the surface by height (exact on a 16:9 surface).
+/// Translation is not here: the compositor applies it (`motion.rs`).
+///
+/// `source` = [`displayed_source_size`], `None` while mpv has not reported
+/// it: native size then falls back to Fit (the reconfig resolves it).
+pub(crate) fn resolve_display_props(
+    geometry: &VideoGeometry,
+    source: Option<(f64, f64)>,
+    surface: (f64, f64),
+) -> EffectiveDisplayProps {
+    let mut props = compose_display_props(geometry, &OutputTransform::default());
+    if geometry.fit_mode != FitMode::Native {
+        return props;
+    }
+    let (sw, sh) = surface;
+    let Some((vw, vh)) = source.filter(|&(w, h)| w > 0.0 && h > 0.0) else { return props };
+    if sw <= 0.0 || sh <= 0.0 {
+        return props;
+    }
+    let fit = (sw / vw).min(sh / vh);
+    props.zoom_log2 = (geometry.scale.max(0.01) * (sh / STAGE_HEIGHT) / fit).log2();
+    props
 }
 
 // ---------------------------------------------------------------------------
@@ -546,6 +620,8 @@ mod tests {
             crop_right: 0.2,
             crop_top: 0.0,
             crop_bottom: 0.05,
+            translation_x: -660.0,
+            translation_y: 120.0,
         };
         let json = serde_json::to_value(g).unwrap();
         let back: VideoGeometry = serde_json::from_value(json).unwrap();
@@ -662,6 +738,91 @@ mod tests {
         let legacy: OutputTransform =
             serde_json::from_value(serde_json::json!({ "rotation": 90, "scale": 1.0 })).unwrap();
         assert_eq!(legacy.rotation, 90.0);
+    }
+
+    /// The width mpv draws a picture at, from `aspect.c`: the fit factor
+    /// times `2^zoom`.
+    fn mpv_width(g: &VideoGeometry, src: (f64, f64), surface: (f64, f64)) -> f64 {
+        let p = resolve_display_props(g, Some(src), surface);
+        src.0 * (surface.0 / src.0).min(surface.1 / src.1) * p.zoom_log2.exp2()
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn native_shows_one_source_pixel_per_stage_pixel() {
+        let g = VideoGeometry { fit_mode: FitMode::Native, ..Default::default() };
+        let w = mpv_width(&g, (600.0, 450.0), (1920.0, 1080.0));
+        assert!(close(w, 600.0), "1:1 on a 1920×1080 surface, got {w}");
+        let p = resolve_display_props(&g, Some((600.0, 450.0)), (1920.0, 1080.0));
+        assert_eq!((p.pan_x, p.pan_y), (0.0, 0.0), "mpv keeps it centred");
+    }
+
+    #[test]
+    fn native_size_follows_the_stage_onto_another_surface() {
+        let g = VideoGeometry { fit_mode: FitMode::Native, scale: 0.5, ..Default::default() };
+        // 600 stage px × 0.5 scale × 2 surface px per stage px.
+        assert!(close(mpv_width(&g, (600.0, 450.0), (3840.0, 2160.0)), 600.0));
+        assert!(close(mpv_width(&g, (600.0, 450.0), (1280.0, 720.0)), 200.0));
+    }
+
+    #[test]
+    fn native_without_a_known_source_falls_back_to_fit() {
+        let g = VideoGeometry { fit_mode: FitMode::Native, scale: 2.0, pan_x: 0.1, ..Default::default() };
+        let p = resolve_display_props(&g, None, (1920.0, 1080.0));
+        assert_eq!(p, compose_display_props(&g, &OutputTransform::default()));
+    }
+
+    #[test]
+    fn other_fit_modes_are_unchanged_and_translation_never_reaches_mpv() {
+        for fit_mode in [FitMode::Fit, FitMode::Fill, FitMode::Stretch] {
+            let g = VideoGeometry { fit_mode, scale: 0.5, pan_x: 0.2, translation_x: 480.0, ..Default::default() };
+            let p = resolve_display_props(&g, Some((600.0, 450.0)), (1920.0, 1080.0));
+            assert_eq!(p, compose_display_props(&g, &OutputTransform::default()), "{fit_mode:?}");
+            assert_eq!(p.pan_x, 0.2);
+        }
+    }
+
+    #[test]
+    fn displayed_source_size_handles_crop_aspect_and_rotation() {
+        let plain = VideoGeometry::default();
+        assert_eq!(displayed_source_size(&plain, (600, 450, 600, 450)), Some((600.0, 450.0)));
+        // Anamorphic: stored 1440 wide, displayed 1920.
+        assert_eq!(displayed_source_size(&plain, (1440, 1080, 1920, 1080)), Some((1920.0, 1080.0)));
+        let cropped = VideoGeometry { crop_left: 0.25, crop_right: 0.25, ..Default::default() };
+        assert_eq!(displayed_source_size(&cropped, (600, 450, 600, 450)), Some((300.0, 450.0)));
+        let turned = VideoGeometry { rotation: 90, ..Default::default() };
+        assert_eq!(displayed_source_size(&turned, (600, 450, 600, 450)), Some((450.0, 600.0)));
+        assert_eq!(displayed_source_size(&plain, (0, 0, 0, 0)), None);
+    }
+
+    #[test]
+    fn needs_source_size_only_for_pixel_geometry() {
+        assert!(!VideoGeometry::default().needs_source_size());
+        assert!(!VideoGeometry { pan_x: 0.3, scale: 2.0, ..Default::default() }.needs_source_size());
+        assert!(VideoGeometry { fit_mode: FitMode::Native, ..Default::default() }.needs_source_size());
+        assert!(!VideoGeometry { translation_y: 1.0, ..Default::default() }.needs_source_size());
+        assert!(VideoGeometry { crop_top: 0.1, ..Default::default() }.needs_source_size());
+    }
+
+    #[test]
+    fn pixel_geometry_serializes_and_old_workspaces_still_load() {
+        let g = VideoGeometry {
+            fit_mode: FitMode::Native,
+            translation_x: -660.0,
+            translation_y: 120.5,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(g).unwrap();
+        assert_eq!(json["fit_mode"], "native");
+        assert_eq!(serde_json::from_value::<VideoGeometry>(json).unwrap(), g);
+
+        let old: VideoGeometry =
+            serde_json::from_value(serde_json::json!({ "fit_mode": "fit", "pan_x": 0.2, "scale": 1.0 }))
+                .unwrap();
+        assert_eq!((old.translation_x, old.translation_y), (0.0, 0.0));
     }
 
     #[test]

@@ -34,9 +34,10 @@ use super::motion::{LayerMotion, MotionProgram, MotionRun, MotionStop};
 use super::output::{all_slots, slot_for_voice, wake_signal, Output};
 use super::types::{
     CrossfadePhase, CrossfadeRequest, LayerStyle, MpvCtx, OutputId, OutputStatus, VideoGeometry,
+    STAGE_HEIGHT, STAGE_WIDTH,
     VoiceId,
 };
-use super::{cs, opt_str, try_apply_crop, OUTPUT_STATUS_TX};
+use super::{apply_slot_geometry, cs, opt_str, OUTPUT_STATUS_TX};
 
 /// Maximum simultaneously-open video slots (excluding the overlay context).
 /// Each active slot is a full decode pipeline; 8 covers any realistic stage.
@@ -176,10 +177,12 @@ pub(super) struct SlotState {
     pub voice_id: Option<VoiceId>,
     /// The AudioEngine voice carrying this content's audio track, if any.
     pub audio_voice_id: Option<VoiceId>,
-    /// Cue geometry, kept for the pixel-crop at `VIDEO_RECONFIG`.
+    /// Cue geometry, kept for the pixel parts resolved at `VIDEO_RECONFIG`
+    /// and when the output surface is resized.
     pub geometry: VideoGeometry,
-    /// `true` once the crop has been resolved for the current load.
-    pub crop_applied: bool,
+    /// `true` once the pixel geometry (crop, native size) has been resolved
+    /// against the current load's source.
+    pub pixel_geometry_applied: bool,
     /// Compositor sort key: explicit layers order below automatic ones,
     /// sequence breaks ties (newest on top).  See [`resolve_layer_key`].
     pub layer_key: u64,
@@ -217,7 +220,10 @@ pub(super) struct SlotState {
     /// A geometry or path fade moving this layer, evaluated by the render
     /// thread every frame (`motion.rs`).
     pub motion: Option<MotionRun>,
-    /// The layer's offset while no motion runs: where the last one left it.
+    /// The layer's position while no motion runs: where the last one left
+    /// it, or the cue's own position ([`SlotState::motion_base`]).  Motion
+    /// translation is **absolute** (QLab's model): a fade's target is a
+    /// stage position, not an offset from the cue's.
     pub motion_rest: LayerMotion,
     /// Width / height of this slot's output at the last rendered frame — what
     /// a motion is sampled against outside the render thread.
@@ -240,7 +246,7 @@ impl SlotState {
             voice_id: None,
             audio_voice_id: None,
             geometry: VideoGeometry::default(),
-            crop_applied: true,
+            pixel_geometry_applied: true,
             layer_key: 0,
             blend_mode: BlendMode::Normal,
             base_opacity: 1.0,
@@ -268,10 +274,33 @@ impl SlotState {
         }
     }
 
-    /// New content (or none): the layer starts unmoved.
+    /// New content (or none): the layer starts unmoved, at its cue's position.
     fn clear_motion(&mut self) {
         self.motion = None;
-        self.motion_rest = LayerMotion::IDENTITY;
+        self.motion_rest = self.motion_base();
+    }
+
+    /// Where the cue's own geometry puts the picture, in motion units: its
+    /// stage-pixel translation as fractions of the stage (Y up), unscaled,
+    /// unrotated.  mpv draws the picture centred; the compositor moves the
+    /// whole layer here, so a picture that starts partly off stage is not
+    /// clipped to the output before it moves on.
+    pub(super) fn motion_base(&self) -> LayerMotion {
+        LayerMotion {
+            tx: self.geometry.translation_x / STAGE_WIDTH,
+            ty: self.geometry.translation_y / STAGE_HEIGHT,
+            ..LayerMotion::IDENTITY
+        }
+    }
+
+    /// The cue geometry changed live: an unmoved layer follows its cue's
+    /// new position; one a fade has moved stays where the fade left it.
+    pub(super) fn set_geometry(&mut self, geometry: VideoGeometry) {
+        let unmoved = self.motion.is_none() && self.motion_rest == self.motion_base();
+        self.geometry = geometry;
+        if unmoved {
+            self.motion_rest = self.motion_base();
+        }
     }
 }
 
@@ -557,6 +586,20 @@ pub(super) struct SlotLoad {
     pub preload: bool,
 }
 
+/// Re-resolve a playing slot's pixel geometry (native size) after its output
+/// surface changed size.
+pub(super) fn refresh_pixel_geometry(slot: &Arc<VideoSlot>, surface: (u32, u32)) {
+    let geometry = slot
+        .state
+        .lock()
+        .ok()
+        .filter(|st| st.voice_id.is_some() && st.geometry.needs_source_size())
+        .map(|st| st.geometry);
+    if let Some(g) = geometry {
+        let _ = apply_slot_geometry(&slot.lib, slot.mpv_ctx.0, &g, surface);
+    }
+}
+
 /// Load content into an (idle) slot.
 pub(super) fn load_into_slot(slot: &Arc<VideoSlot>, load: SlotLoad) {
     let lib = &slot.lib;
@@ -569,7 +612,7 @@ pub(super) fn load_into_slot(slot: &Arc<VideoSlot>, load: SlotLoad) {
         st.voice_id = Some(load.voice_id);
         st.audio_voice_id = load.audio_voice_id;
         st.geometry = load.geometry;
-        st.crop_applied = !load.geometry.has_crop();
+        st.pixel_geometry_applied = !load.geometry.needs_source_size();
         st.layer_key = resolve_layer_key(load.layer_style.layer, seq);
         st.blend_mode = load.layer_style.blend_mode;
         st.base_opacity = load.layer_style.opacity.clamp(0.0, 1.0) as f32;
@@ -612,9 +655,10 @@ pub(super) fn load_into_slot(slot: &Arc<VideoSlot>, load: SlotLoad) {
     };
     abandon_crossfade(previous_crossfade);
 
-    // Per-slot scalar geometry (crop resolves at VIDEO_RECONFIG).
-    super::apply_scalar_geometry(lib, ctx, &load.geometry);
-    let _ = try_apply_crop(lib, ctx, &load.geometry);
+    // Per-slot geometry.  The pixel parts resolve at VIDEO_RECONFIG: the
+    // video-params mpv reports here may still be the previous file's.
+    let surface = super::output::surface_size_of(slot.output_id).unwrap_or((1920, 1080));
+    let _ = apply_slot_geometry(lib, ctx, &load.geometry, surface);
 
     unsafe {
         let keep_open = if load.hold_last_frame && !load.is_image { "yes" } else { "no" };
@@ -1101,9 +1145,10 @@ pub(super) fn animate_opacity(slot: &Arc<VideoSlot>, target: f32, duration_ms: u
 // Layer motion
 // ---------------------------------------------------------------------------
 
-/// The layer offset to draw this frame, on an output of `width` × `height`.
-/// Called by the render thread; a finished motion settles into the rest
-/// offset here, so the layer stays where the fade left it.
+/// The layer's transform to draw this frame, on an output of `width` ×
+/// `height`: where its cue puts it, or where a fade has moved it.  Called
+/// by the render thread; a finished motion settles into the rest position
+/// here, so the layer stays where the fade left it.
 pub(super) fn motion_frame(slot: &Arc<VideoSlot>, width: u32, height: u32) -> LayerMotion {
     let Ok(mut guard) = slot.state.lock() else { return LayerMotion::IDENTITY };
     let st = &mut *guard;
@@ -1221,17 +1266,20 @@ fn slot_event_loop(slot: Arc<VideoSlot>) {
             }
 
             MPV_EVENT_VIDEO_RECONFIG => {
-                // Source dimensions are now known — resolve the pixel crop.
+                // Source dimensions are now known — resolve the pixel geometry.
+                // The flag is set first: the crop itself triggers a reconfig.
                 let geometry = slot.state.lock().ok().and_then(|mut st| {
-                    if st.crop_applied {
+                    if st.pixel_geometry_applied {
                         None
                     } else {
-                        st.crop_applied = true;
+                        st.pixel_geometry_applied = true;
                         Some(st.geometry)
                     }
                 });
                 if let Some(g) = geometry {
-                    let _ = try_apply_crop(&lib, ctx as *mut c_void, &g);
+                    let surface =
+                        super::output::surface_size_of(slot.output_id).unwrap_or((1920, 1080));
+                    let _ = apply_slot_geometry(&lib, ctx as *mut c_void, &g, surface);
                 }
                 slot.wake();
             }
@@ -1490,6 +1538,38 @@ pub(super) fn position_ms(slot: &Arc<VideoSlot>) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(x_px: f64, y_px: f64) -> VideoGeometry {
+        VideoGeometry { translation_x: x_px, translation_y: y_px, ..VideoGeometry::default() }
+    }
+
+    #[test]
+    fn a_new_load_rests_at_its_cues_stage_position() {
+        let mut st = SlotState::idle();
+        st.geometry = at(-660.0, 108.0);
+        st.clear_motion();
+        assert!((st.motion_rest.tx - (-660.0 / 1920.0)).abs() < 1e-12);
+        assert!((st.motion_rest.ty - 0.1).abs() < 1e-12, "Y up, fraction of the stage height");
+        assert_eq!((st.motion_rest.scale, st.motion_rest.rotation_deg), (1.0, 0.0));
+
+        st.geometry = VideoGeometry::default();
+        st.clear_motion();
+        assert!(st.motion_rest.is_identity(), "a centred cue draws with no layer transform");
+    }
+
+    #[test]
+    fn a_live_position_edit_moves_an_unmoved_layer_only() {
+        let mut st = SlotState::idle();
+        st.set_geometry(at(-660.0, 0.0));
+        st.clear_motion();
+        st.set_geometry(at(300.0, 0.0));
+        assert!((st.motion_rest.tx - 300.0 / 1920.0).abs() < 1e-12, "follows the edit");
+
+        // A fade left it somewhere else: the edit must not yank it back.
+        st.motion_rest.tx = 0.4;
+        st.set_geometry(at(-100.0, 0.0));
+        assert_eq!(st.motion_rest.tx, 0.4);
+    }
 
     #[test]
     fn hwdec_failure_detected_from_the_real_mpv_log_lines() {

@@ -216,14 +216,14 @@ fn map_cue(cue: &Value, ctx: &mut MapContext, report: &mut Vec<ImportedCue>) -> 
     let mut note: Option<String> = None;
     let mapped = match class.as_str() {
         "AudioCue" => cues::audio(cue, ctx.pan_starts),
-        "VideoCue" => cues::video(cue),
+        "VideoCue" => cues::video(cue, ctx.outputs),
         // A camera cue has no file. One that carries a media target anyway
         // (seen in older workspaces) is really a video cue.
         "CameraCue" => {
             if cues::media_path(cue).is_some() {
-                cues::video(cue)
+                cues::video(cue, ctx.outputs)
             } else {
-                cues::camera(cue, ctx.patches)
+                cues::camera(cue, ctx.patches, ctx.outputs)
             }
         }
         "GroupCue" => {

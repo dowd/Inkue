@@ -103,6 +103,17 @@ fn common(cue: &Value, cue_type: &str) -> Map<String, Value> {
     out
 }
 
+/// A picture cue's own Geometry tab ([`geometry::picture`]).
+fn add_picture_geometry(out: &mut Map<String, Value>, cue: &Value, outputs: &VideoOutputs) {
+    let picture = geometry::picture(cue, outputs);
+    if let Some(g) = picture.geometry {
+        out.insert("geometry".into(), g);
+    }
+    for note in &picture.notes {
+        add_note(out, note);
+    }
+}
+
 /// Append an explanatory line to a cue's notes without losing what is there.
 fn add_note(cue_json: &mut Map<String, Value>, extra: &str) {
     let existing = cue_json.get("notes").and_then(Value::as_str).unwrap_or("").to_string();
@@ -209,8 +220,9 @@ pub fn audio(cue: &Value, pan_starts: &std::collections::HashMap<String, f64>) -
     Value::Object(out)
 }
 
-pub fn video(cue: &Value) -> Value {
+pub fn video(cue: &Value, outputs: &VideoOutputs) -> Value {
     let mut out = common(cue, "video");
+    add_picture_geometry(&mut out, cue, outputs);
     out.insert("file_path".into(), json!(media_path(cue)));
     out.insert("volume_db".into(), json!(0.0));
     out.insert("start_time_ms".into(), json!(ms(cue, "startTime")));
@@ -220,8 +232,9 @@ pub fn video(cue: &Value) -> Value {
     Value::Object(out)
 }
 
-pub fn camera(cue: &Value, patches: &Patches) -> Value {
+pub fn camera(cue: &Value, patches: &Patches, outputs: &VideoOutputs) -> Value {
     let mut out = common(cue, "camera");
+    add_picture_geometry(&mut out, cue, outputs);
     let device = patches.camera_device(cue.get("cameraPatchID").and_then(Value::as_str));
     out.insert(
         "source".into(),
